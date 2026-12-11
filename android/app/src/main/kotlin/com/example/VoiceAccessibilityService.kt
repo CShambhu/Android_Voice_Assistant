@@ -120,15 +120,30 @@ private fun stateOf(node: AccessibilityNodeInfo): Boolean? {
         return node.isChecked
     }
 
-    // Use selected state only when the node is explicitly selected.
+    // Quick Settings tiles announce their state as "On" / "Off" (Android 11+).
+    // Without this, an OFF tile was reported as "unknown" and OFF never verified.
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        when (node.stateDescription?.toString()?.trim()?.lowercase(Locale.ROOT)) {
+            "on" -> return true
+            "off" -> return false
+        }
+    }
+
+    // Selected = lit tile on most phones.
     if (node.isSelected) {
         return true
     }
 
-    // Accessibility descriptions are manufacturer-dependent.
-    // Do not guess the state from words such as ON/OFF.
+    // Unknown. DeviceControl passes the phone's real state through [probe].
     return null
 }
+
+// Set by toggleQuickSettingTile: reads the phone's REAL setting (Wi-Fi,
+// Bluetooth, ...). Tile text is manufacturer-dependent; this is not.
+private var activeProbe: (() -> Boolean?)? = null
+
+private fun tileState(node: AccessibilityNodeInfo): Boolean? =
+    activeProbe?.invoke() ?: stateOf(node)
 
 
     // Every window we can read, Quick Settings (SystemUI) first.
@@ -460,8 +475,11 @@ private fun stateOf(node: AccessibilityNodeInfo): Boolean? {
         tapIcon: Boolean = false,
         choices: List<String> = emptyList(),
         openBySwipe: Boolean = true,
+        probe: (() -> Boolean?)? = null,
         onResult: (TileResult) -> Unit
     ) {
+        activeProbe = probe
+
         // On the lock screen, pull the panel down the way a finger does.
         // Otherwise use Android's own "open Quick Settings" action.
         val opened = if (openBySwipe) {
@@ -518,7 +536,7 @@ private fun stateOf(node: AccessibilityNodeInfo): Boolean? {
                     return
                 }
 
-                val before = stateOf(tile)
+                val before = tileState(tile)
 
                 Log.i(
                     TILE_TAG,
@@ -529,7 +547,9 @@ private fun stateOf(node: AccessibilityNodeInfo): Boolean? {
                 // so its state can't be trusted. Other tiles can.
                 val mergedInternetTile = textOf(tile).contains("internet")
 
-                if (!mergedInternetTile && desired != null && before == desired) {
+                if ((!mergedInternetTile || activeProbe != null) &&
+                    desired != null && before == desired
+                ) {
                     closePanel()
                     onResult(TileResult.ALREADY)
                     return
@@ -607,7 +627,7 @@ private fun stateOf(node: AccessibilityNodeInfo): Boolean? {
     uiHandler.postDelayed({
 
         val tile = findClickable(labels)
-        val after = tile?.let { stateOf(it) }
+        val after = tile?.let { tileState(it) }
 
         closePanel()
 
@@ -695,7 +715,7 @@ private fun stateOf(node: AccessibilityNodeInfo): Boolean? {
             }
 
             uiHandler.postDelayed({
-                val after = findClickable(labels)?.let { stateOf(it) }
+                val after = findClickable(labels)?.let { tileState(it) }
 
                 closePanel()
 
@@ -740,7 +760,7 @@ onResult(
                 return@postDelayed
             }
 
-            val before = stateOf(tile)
+            val before = tileState(tile)
 
             if (desired != null && before == desired) {
                 closePanel()
@@ -771,7 +791,7 @@ onResult(
                     return@postDelayed
                 }
 
-                val after = findClickable(labels)?.let { stateOf(it) }
+                val after = findClickable(labels)?.let { tileState(it) }
 
                 // If this opened the dialog again, close it.
                 if (findDialogSwitch(labels) != null) {

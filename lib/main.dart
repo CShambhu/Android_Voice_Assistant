@@ -528,6 +528,7 @@ class _SetupScreenState extends State<SetupScreen> with WidgetsBindingObserver {
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state != AppLifecycleState.resumed) return;
+    unawaited(_syncListeningState());
 
     unawaited(_refreshDevicePermissions());
 
@@ -1078,6 +1079,12 @@ class _SetupScreenState extends State<SetupScreen> with WidgetsBindingObserver {
             case 'wakeWord':
               wakeWordCount++;
               wakeStatus = 'Wake word detected';
+              break;
+
+            case 'mic':
+              // Mic switched from the notification.
+              backgroundListening = value == 'on';
+              wakeStatus = value == 'on' ? 'listening' : 'Microphone is off';
               break;
 
             case 'command':

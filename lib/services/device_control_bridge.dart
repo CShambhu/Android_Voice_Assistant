@@ -56,4 +56,13 @@ class DeviceControlBridge {
       (await _channel.invokeMethod<bool>('hasDndAccess')) ?? false;
 
   Future<void> openDndAccess() => _channel.invokeMethod('openDndAccess');
+
+  /// NOT_INSTALLED, NOT_RUNNING, NEEDS_PERMISSION or READY.
+  Future<String> handsFreeStatus() async =>
+      (await _channel.invokeMethod<String>('handsFreeStatus')) ??
+      'NOT_INSTALLED';
+
+  /// Does the next setup step (install / start / allow Shizuku).
+  Future<String> handsFreeSetup() async =>
+      (await _channel.invokeMethod<String>('handsFreeSetup')) ?? '';
 }

@@ -2,6 +2,7 @@ package com.example.android_voice_assistant
 
 import android.app.KeyguardManager
 import android.app.NotificationManager
+import android.content.pm.PackageManager
 import android.bluetooth.BluetoothManager
 import android.content.Context
 import android.content.Intent
@@ -14,12 +15,13 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
+import android.view.Surface
 import android.provider.Settings
 import android.util.Log
 
 object DeviceControl {
 
-    private const val TAG = "WifiDebug"
+    private const val TAG = "HelloBossControl"
 
     enum class Feature(
         val display: String,
@@ -144,206 +146,203 @@ object DeviceControl {
     private var torchOn = false
     private var torchRegistered = false
 
-    
-fun execute(
-    ctx: Context,
-    feature: Feature,
-    desired: Boolean?,
-    report: (String) -> Unit
-) {
-    Log.e(TAG, "EXECUTE: feature=${feature.display}, desired=$desired")
+    private val ui = Handler(Looper.getMainLooper())
 
-    val keyguard =
-        ctx.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
+    // =========================================================================
+    // ENTRY POINT
+    //
+    // Order of attack, best first:
+    //   1. Direct Android APIs (flashlight, Do Not Disturb, auto-rotate).
+    //      Work with the phone locked and the screen off.
+    //   2. Already in the requested state? Say so, touch nothing.
+    //   3. Hands-free mode (Shizuku, optional): Wi-Fi, Bluetooth, mobile data,
+    //      Airplane mode, Location ... switched by a shell command. Works with
+    //      the phone locked and the screen off. No screen, no unlock.
+    //   4. Fallback: locked phone -> Android's own unlock prompt, then the
+    //      Quick Settings tile. Unlocked phone -> the tile straight away.
+    //
+    // Hello Boss never sees or stores the PIN / pattern / fingerprint.
+    // =========================================================================
 
-    // Handle controls while the phone is locked.
-    if (keyguard.isKeyguardLocked && needsScreen(ctx, feature)) {
-
-        when (feature) {
-
-            Feature.WIFI -> {
-                lockedControl(ctx, feature, desired, report)
-            }
-
-            Feature.AIRPLANE -> {
-                Log.i(TAG, "Locked-screen Airplane mode control")
-
-                withScreenOn(ctx, true) {
-                    airplaneMode(ctx, desired, report)
-                }
-            }
-
-            else -> {
-                Log.i(
-                    TAG,
-                    "Attempting locked-screen Quick Settings: ${feature.display}"
-                )
-
-                withScreenOn(ctx, true) {
-                    tile(ctx, feature, desired, report)
-                }
-            }
-        }
-
-        return
-    }
-
-    // Normal operation when the phone is unlocked.
-    withScreenOn(ctx, needsScreen(ctx, feature)) {
-
-        when (feature) {
-
-            Feature.FLASHLIGHT -> {
-                report(flashlight(ctx, desired))
-            }
-
-            Feature.SCREENSHOT -> {
-                val service = VoiceAccessibilityService.instance
-
-                if (service == null) {
-                    report("Turn on Accessibility first")
-                } else if (service.captureScreenshot()) {
-                    report("Screenshot taken")
-                } else {
-                    report("Could not take a screenshot")
-                }
-            }
-
-            Feature.LOCATION,
-            Feature.BLUETOOTH -> {
-                tile(ctx, feature, desired, report)
-            }
-
-            Feature.DND -> {
-                val nm =
-                    ctx.getSystemService(NotificationManager::class.java)
-
-                if (nm.isNotificationPolicyAccessGranted) {
-                    try {
-                        report(doNotDisturb(nm, desired))
-                    } catch (e: Exception) {
-                        report("Could not change Do Not Disturb: ${e.message}")
-                    }
-                } else {
-                    tile(ctx, feature, desired, report)
-                }
-            }
-
-            Feature.AUTO_ROTATE -> {
-                if (Settings.System.canWrite(ctx)) {
-                    try {
-                        report(autoRotate(ctx, desired))
-                    } catch (e: Exception) {
-                        report("Could not change auto-rotate: ${e.message}")
-                    }
-                } else {
-                    tile(ctx, feature, desired, report)
-                }
-            }
-
-            Feature.AIRPLANE -> {
-                airplaneMode(ctx, desired, report)
-            }
-
-            else -> {
-                tile(ctx, feature, desired, report)
-            }
-        }
-    }
-}
-
-
-    private fun realState(
-    ctx: Context,
-    feature: Feature
-): Boolean? = try {
-
-    when (feature) {
-
-        Feature.WIFI -> {
-            val wifi = ctx.applicationContext
-                .getSystemService(Context.WIFI_SERVICE) as WifiManager
-
-            wifi.isWifiEnabled
-        }
-
-        Feature.BLUETOOTH -> {
-            val manager = ctx.getSystemService(
-                Context.BLUETOOTH_SERVICE
-            ) as BluetoothManager
-
-            manager.adapter?.isEnabled
-        }
-
-        Feature.LOCATION -> {
-            val manager = ctx.getSystemService(
-                Context.LOCATION_SERVICE
-            ) as LocationManager
-
-            manager.isLocationEnabled
-        }
-
-        Feature.AIRPLANE -> {
-            isAirplaneOn(ctx)
-        }
-
-        Feature.AUTO_ROTATE -> {
-            Settings.System.getInt(
-                ctx.contentResolver,
-                Settings.System.ACCELEROMETER_ROTATION,
-                0
-            ) == 1
-        }
-
-        Feature.MOBILE_DATA -> {
-            null
-        }
-
-        else -> null
-    }
-
-} catch (e: Exception) {
-    Log.e(TAG, "Could not read ${feature.display} state", e)
-    null
-}
-
-private fun verifyState(
-    ctx: Context,
-    feature: Feature,
-    target: Boolean
-): Boolean {
-    return when (feature) {
-        Feature.WIFI,
-        Feature.BLUETOOTH,
-        Feature.LOCATION,
-        Feature.AIRPLANE,
-        Feature.AUTO_ROTATE -> realState(ctx, feature) == target
-
-        else -> false
-    }
-}
-
-
-
-
-    // Locked phone. Samsung (and most phones) ignore Quick Settings taps
-    // while locked, so the only way that works is: if the setting is already
-    // as requested, say so; otherwise ask the USER to unlock with Android's own
-    // prompt, and run the command right after. Hello Boss never sees the PIN.
-    private fun lockedControl(
+    fun execute(
         ctx: Context,
         feature: Feature,
         desired: Boolean?,
         report: (String) -> Unit
     ) {
-        val before = realState(ctx, feature)
+        val app = ctx.applicationContext
+        Log.i(TAG, "EXECUTE ${feature.display} desired=$desired")
 
-        if (before != null && desired != null && before == desired) {
-            report("${feature.display} is already ${if (desired) "on" else "off"}")
+        // 1. Direct APIs ------------------------------------------------------
+        when (feature) {
+            Feature.FLASHLIGHT -> {
+                report(
+                    try {
+                        flashlight(app, desired)
+                    } catch (e: Exception) {
+                        "Could not use the flashlight: ${e.message}"
+                    }
+                )
+                return
+            }
+
+            Feature.DND -> {
+                val nm = app.getSystemService(NotificationManager::class.java)
+                if (nm.isNotificationPolicyAccessGranted) {
+                    report(
+                        try {
+                            doNotDisturb(nm, desired)
+                        } catch (e: Exception) {
+                            "Could not change Do Not Disturb: ${e.message}"
+                        }
+                    )
+                    return
+                }
+            }
+
+            Feature.AUTO_ROTATE -> {
+                if (Settings.System.canWrite(app)) {
+                    report(
+                        try {
+                            autoRotate(app, desired)
+                        } catch (e: Exception) {
+                            "Could not change auto-rotate: ${e.message}"
+                        }
+                    )
+                    return
+                }
+            }
+
+            else -> Unit
+        }
+
+        // 2. Already done? -----------------------------------------------------
+        val before = realState(app, feature)
+        val target: Boolean? = desired ?: before?.let { !it }
+
+        if (desired != null && before != null && before == desired) {
+            report("${feature.display} is already ${onOff(desired)}")
             return
         }
 
-        requestUnlock(ctx, feature, desired, report)
+        // 3. Hands-free mode ---------------------------------------------------
+        if (target != null && trySecureSettings(app, feature, target)) {
+            awaitState(app, feature, target) { actual ->
+                report(resultText(feature, target, actual))
+            }
+            return
+        }
+
+        val command = if (target != null) shellCommand(feature, target) else null
+
+        if (command != null && PrivilegedShell.isReady(app)) {
+            PrivilegedShell.run(app, command) { result ->
+                if (!result.ok) {
+                    Log.w(TAG, "Shell command failed: ${result.output}")
+                    fallback(app, feature, desired, report)
+                    return@run
+                }
+
+                awaitState(app, feature, target!!) { actual ->
+                    report(resultText(feature, target, actual))
+                }
+            }
+            return
+        }
+
+        if (target == null && shellCommand(feature, true) != null &&
+            PrivilegedShell.isReady(app)
+        ) {
+            // Hands-free mode is ready, but this phone will not tell us the
+            // current state, so "toggle" would be a guess.
+            report("Say \"turn ${feature.display} on\" or \"off\"")
+            return
+        }
+
+        // 4. Fallback ----------------------------------------------------------
+        fallback(app, feature, desired, report)
+    }
+
+    private fun onOff(on: Boolean) = if (on) "on" else "off"
+
+    private fun resultText(feature: Feature, target: Boolean, actual: Boolean?): String =
+        when {
+            actual == null -> "${feature.display} ${onOff(target)}"
+            actual == target -> "${feature.display} turned ${onOff(target)}"
+            else -> "Tried to turn ${feature.display} ${onOff(target)}, " +
+                "but it is still ${onOff(actual)}."
+        }
+
+    // Waits (up to ~4 s) for the real setting to reach [target]. Wi-Fi and
+    // Bluetooth take a moment, so the first read is often still "old".
+    private fun awaitState(
+        ctx: Context,
+        feature: Feature,
+        target: Boolean,
+        done: (Boolean?) -> Unit
+    ) {
+        var tries = 0
+
+        val poll = object : Runnable {
+            override fun run() {
+                val actual = realState(ctx, feature)
+                tries++
+
+                if (actual == null || actual == target || tries >= 13) {
+                    done(actual)
+                } else {
+                    ui.postDelayed(this, 300)
+                }
+            }
+        }
+
+        ui.postDelayed(poll, 250)
+    }
+
+    // ---------------------------------------------------------------- fallback
+
+    private fun fallback(
+        ctx: Context,
+        feature: Feature,
+        desired: Boolean?,
+        report: (String) -> Unit
+    ) {
+        val keyguard = ctx.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
+
+        // Locked: Android ignores Quick Settings taps behind a secure lock
+        // screen, so ask the user to unlock with Android's own prompt and
+        // run the command right after.
+        if (keyguard.isKeyguardLocked) {
+            if (feature == Feature.AUTO_ROTATE) {
+                report(
+                    "Unlock your phone to change auto-rotate. To change it " +
+                        "with the screen off, allow \"Modify system settings\" " +
+                        "for Hello Boss."
+                )
+                return
+            }
+
+            requestUnlock(ctx, feature, desired, report)
+            return
+        }
+
+        withScreenOn(ctx, true) {
+            when (feature) {
+                Feature.SCREENSHOT -> {
+                    val service = VoiceAccessibilityService.instance
+
+                    when {
+                        service == null -> report("Turn on Accessibility first")
+                        service.captureScreenshot() -> report("Screenshot taken")
+                        else -> report("Could not take a screenshot")
+                    }
+                }
+
+                Feature.AIRPLANE -> airplaneMode(ctx, desired, report)
+
+                else -> tile(ctx, feature, desired, report)
+            }
+        }
     }
 
     private fun requestUnlock(
@@ -352,11 +351,7 @@ private fun verifyState(
         desired: Boolean?,
         report: (String) -> Unit
     ) {
-        val word = when (desired) {
-            true -> "on"
-            false -> "off"
-            null -> "toggled"
-        }
+        val word = desired?.let { onOff(it) } ?: "toggled"
 
         try {
             ctx.startActivity(
@@ -373,17 +368,126 @@ private fun verifyState(
         }
     }
 
-    // Quick Settings tiles need a lit screen. Direct APIs (torch, DND with
-    // access, auto-rotate with permission) work with the screen off.
-    private fun needsScreen(ctx: Context, feature: Feature): Boolean =
-        when (feature) {
-            Feature.FLASHLIGHT -> false
+    // ------------------------------------------------------- hands-free mode
+
+    /** Features a shell command can switch (see PrivilegedShell). */
+    fun supportsHandsFree(feature: Feature): Boolean = shellCommand(feature, true) != null
+
+    // One FIXED command per feature. No user text ever goes into these.
+    private fun shellCommand(feature: Feature, on: Boolean): String? {
+        val enable = if (on) "enable" else "disable"
+        val one = if (on) 1 else 0
+
+        return when (feature) {
+            Feature.WIFI -> "svc wifi $enable"
+            Feature.BLUETOOTH -> "svc bluetooth $enable"
+            Feature.MOBILE_DATA -> "svc data $enable"
+
+            Feature.AIRPLANE ->
+                "cmd connectivity airplane-mode $enable || " +
+                    "{ settings put global airplane_mode_on $one; " +
+                    "am broadcast -a android.intent.action.AIRPLANE_MODE --ez state $on; }"
+
+            Feature.LOCATION ->
+                "cmd location set-location-enabled $on || " +
+                    "settings put secure location_mode ${if (on) 3 else 0}"
+
+            Feature.AUTO_ROTATE ->
+                if (on) "settings put system accelerometer_rotation 1"
+                else "settings put system accelerometer_rotation 0; " +
+                    "settings put system user_rotation 0"
+
             Feature.DND ->
-                !ctx.getSystemService(NotificationManager::class.java)
-                    .isNotificationPolicyAccessGranted
-            Feature.AUTO_ROTATE -> !Settings.System.canWrite(ctx)
-            else -> true
+                "cmd notification set_dnd ${if (on) "priority" else "off"}"
+
+            Feature.NFC -> "svc nfc $enable"
+            Feature.DARK_MODE -> "cmd uimode night ${if (on) "yes" else "no"}"
+            Feature.BATTERY_SAVER -> "settings put global low_power $one"
+            Feature.DATA_SAVER -> "cmd netpolicy set restrict-background $on"
+
+            else -> null
         }
+    }
+
+    // Location can also be switched without Shizuku, if the developer/user
+    // granted WRITE_SECURE_SETTINGS once over ADB:
+    //   adb shell pm grant com.example.android_voice_assistant android.permission.WRITE_SECURE_SETTINGS
+    @Suppress("DEPRECATION")
+    private fun trySecureSettings(ctx: Context, feature: Feature, on: Boolean): Boolean {
+        if (feature != Feature.LOCATION) return false
+
+        if (ctx.checkSelfPermission("android.permission.WRITE_SECURE_SETTINGS") !=
+            PackageManager.PERMISSION_GRANTED
+        ) return false
+
+        return try {
+            Settings.Secure.putInt(
+                ctx.contentResolver,
+                Settings.Secure.LOCATION_MODE,
+                if (on) Settings.Secure.LOCATION_MODE_HIGH_ACCURACY
+                else Settings.Secure.LOCATION_MODE_OFF
+            )
+        } catch (e: Exception) {
+            Log.w(TAG, "Secure settings write failed", e)
+            false
+        }
+    }
+
+    // ------------------------------------------------------------- real state
+
+    /**
+     * What the phone is ACTUALLY doing, or null when we cannot tell.
+     * Only features with a reliable reading are listed; for the rest we trust
+     * the command's result.
+     */
+    @Suppress("DEPRECATION")
+    fun realState(ctx: Context, feature: Feature): Boolean? = try {
+        when (feature) {
+            Feature.WIFI -> {
+                val wifi = ctx.applicationContext
+                    .getSystemService(Context.WIFI_SERVICE) as WifiManager
+                wifi.isWifiEnabled
+            }
+
+            Feature.BLUETOOTH -> {
+                val manager = ctx.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
+                val adapter = manager.adapter
+                // "Turning on" counts as on, so we do not report a false failure.
+                adapter?.let { it.state == android.bluetooth.BluetoothAdapter.STATE_ON ||
+                    it.state == android.bluetooth.BluetoothAdapter.STATE_TURNING_ON }
+            }
+
+            Feature.LOCATION -> {
+                val manager = ctx.getSystemService(Context.LOCATION_SERVICE) as LocationManager
+                manager.isLocationEnabled
+            }
+
+            Feature.AIRPLANE -> isAirplaneOn(ctx)
+
+            Feature.AUTO_ROTATE ->
+                Settings.System.getInt(
+                    ctx.contentResolver, Settings.System.ACCELEROMETER_ROTATION, 0
+                ) == 1
+
+            Feature.DND ->
+                ctx.getSystemService(NotificationManager::class.java)
+                    .currentInterruptionFilter != NotificationManager.INTERRUPTION_FILTER_ALL
+
+            Feature.BATTERY_SAVER ->
+                (ctx.getSystemService(Context.POWER_SERVICE) as PowerManager).isPowerSaveMode
+
+            Feature.MOBILE_DATA -> {
+                // Readable on most phones; -1 (missing) means "unknown".
+                val v = Settings.Global.getInt(ctx.contentResolver, "mobile_data", -1)
+                if (v == -1) null else v == 1
+            }
+
+            else -> null
+        }
+    } catch (e: Exception) {
+        Log.w(TAG, "Could not read ${feature.display} state", e)
+        null
+    }
 
     // Wakes the screen if it is off, then runs the action.
     // This does NOT unlock a PIN/pattern/fingerprint lock.
@@ -428,20 +532,12 @@ private fun withScreenOn(
 }
 
     // ----------------------------------------
-    // AIRPLANE MODE
+    // AIRPLANE MODE (no shell access)
     // ----------------------------------------
     //
-    // Why there is no direct toggle:
-    //  - Writing Settings.Global.AIRPLANE_MODE_ON needs WRITE_SECURE_SETTINGS,
-    //    which only system apps (or an ADB grant) can hold.
-    //  - Even with it, the radios only react through the system's own
-    //    connectivity service (needs NETWORK_AIRPLANE_MODE, a system-only
-    //    permission); the old AIRPLANE_MODE broadcast is protected.
-    //  - A Device Owner can only block the setting
-    //    (UserManager.DISALLOW_AIRPLANE_MODE), not change it.
-    // So: tap the Flight mode tile through Accessibility if the tile exists
-    // (no dialog), else open Android's own Airplane mode page. Either way the
-    // REAL resulting state is what gets reported.
+    // There is no public API to toggle it. Without hands-free mode: tap the
+    // Flight mode tile through Accessibility, else open Android's own page.
+    // The REAL resulting state is always what gets reported.
 
     private fun isAirplaneOn(ctx: Context): Boolean =
         Settings.Global.getInt(
@@ -457,7 +553,7 @@ private fun withScreenOn(
     ) {
         val now = isAirplaneOn(ctx)
         val target = desired ?: !now
-        val word = if (target) "on" else "off"
+        val word = onOff(target)
 
         if (now == target) {
             report("Airplane mode is already $word")
@@ -466,26 +562,22 @@ private fun withScreenOn(
 
         val tileService = VoiceAccessibilityService.instance
 
-        // Best way, no page at all: tap the Flight mode tile in Quick Settings.
         if (tileService != null) {
             tileService.toggleQuickSettingTile(
                 labels = Feature.AIRPLANE.tileLabels,
                 desired = target,
                 dialogLabels = Feature.AIRPLANE.dialogLabels,
                 tapIcon = Feature.AIRPLANE.tapIcon,
-                choices = Feature.AIRPLANE.choices
+                choices = Feature.AIRPLANE.choices,
+                openBySwipe = false,
+                probe = { isAirplaneOn(ctx) }
             ) { result ->
                 if (result == TileResult.NOT_FOUND) {
                     airplaneViaPage(ctx, target, report)
                 } else {
-                    Handler(Looper.getMainLooper()).postDelayed({
-                        val actual = isAirplaneOn(ctx)
-                        report(
-                            if (actual == target) "Airplane mode $word"
-                            else "Tried to turn Airplane mode $word, but it is " +
-                                "still ${if (actual) "on" else "off"}."
-                        )
-                    }, 1000)
+                    awaitState(ctx, Feature.AIRPLANE, target) { actual ->
+                        report(resultText(Feature.AIRPLANE, target, actual))
+                    }
                 }
             }
             return
@@ -643,7 +735,7 @@ private fun withScreenOn(
     }
 
     // ----------------------------------------
-    // AUTO ROTATE
+    // AUTO ROTATE (needs "Modify system settings")
     // ----------------------------------------
 
     private fun autoRotate(ctx: Context, desired: Boolean?): String {
@@ -660,7 +752,12 @@ private fun withScreenOn(
             if (target) 1 else 0
         )
 
-        return if (target) "Auto-rotate on" else "Auto-rotate off"
+        // Off = locked upright (portrait), like the Quick Settings tile.
+        if (!target) {
+            Settings.System.putInt(cr, Settings.System.USER_ROTATION, Surface.ROTATION_0)
+        }
+
+        return "Auto-rotate ${onOff(target)}"
     }
 
     // ----------------------------------------
@@ -700,7 +797,7 @@ private fun withScreenOn(
     }
 
     // ----------------------------------------
-    // QUICK SETTINGS TILE CONTROL
+    // QUICK SETTINGS TILE CONTROL (fallback)
     // ----------------------------------------
 
     private fun tile(
@@ -709,21 +806,16 @@ private fun withScreenOn(
         desired: Boolean?,
         report: (String) -> Unit
     ) {
-        Log.e(TAG, "TILE FUNCTION CALLED: feature=${feature.display}, desired=$desired")
-
         val service = VoiceAccessibilityService.instance
 
         if (service == null) {
-            Log.e(TAG, "Accessibility service is NULL")
             report("Turn on Accessibility first")
             return
         }
 
-        val word = when (desired) {
-            true -> "on"
-            false -> "off"
-            null -> "toggled"
-        }
+        val before = realState(ctx, feature)
+        val target: Boolean? = desired ?: before?.let { !it }
+        val word = desired?.let { onOff(it) } ?: "toggled"
 
         service.toggleQuickSettingTile(
             labels = feature.tileLabels,
@@ -731,40 +823,38 @@ private fun withScreenOn(
             dialogLabels = feature.dialogLabels,
             tapIcon = feature.tapIcon,
             choices = feature.choices,
-            openBySwipe = true
+            openBySwipe = false,
+            probe = if (before != null) { { realState(ctx, feature) } } else null
         ) { result ->
 
-            Log.e(
-                TAG,
-                "TILE CALLBACK: feature=${feature.display}, result=$result"
-            )
+            Log.i(TAG, "Tile result for ${feature.display}: $result")
 
             when (result) {
-
-                TileResult.CHANGED -> {
-                    report("${feature.display} $word")
+                TileResult.CHANGED,
+                TileResult.FAILED -> {
+                    // Trust the phone, not the tile's description.
+                    if (target != null && before != null) {
+                        awaitState(ctx, feature, target) { actual ->
+                            report(resultText(feature, target, actual))
+                        }
+                    } else if (result == TileResult.CHANGED) {
+                        report("${feature.display} $word")
+                    } else {
+                        report(
+                            "Tried to turn ${feature.display} $word, but could " +
+                                "not verify the change."
+                        )
+                    }
                 }
 
-                TileResult.ALREADY -> {
-                    report("${feature.display} is already $word")
-                }
+                TileResult.ALREADY -> report("${feature.display} is already $word")
 
                 TileResult.NOT_FOUND -> {
                     openFallback(ctx, feature)
 
                     report(
                         "Could not find the ${feature.display} tile in Quick " +
-                            "Settings. Check that the tile is added to your panel. " +
-                            "Opened settings instead. Panel showed: " +
-                            service.lastPanelDump.take(250)
-                    )
-                }
-
-                TileResult.FAILED -> {
-                    report(
-                        "Tried to turn ${feature.display} $word, " +
-                            "but could not verify the change. " +
-                            "Your phone may require manual operation."
+                            "Settings. Add it to your panel. Opened settings instead."
                     )
                 }
             }

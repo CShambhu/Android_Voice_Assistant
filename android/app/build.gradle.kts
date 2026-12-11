@@ -6,6 +6,9 @@ plugins {
 
 android {
     namespace = "com.example.android_voice_assistant"
+     buildFeatures {
+        aidl = true
+    }
     compileSdk = flutter.compileSdkVersion
     ndkVersion = "29.0.13113456"
 
@@ -46,4 +49,6 @@ flutter {
 }
 dependencies {
     implementation("com.github.VoxRT:voxrt-wake-word-android:v0.1.0")
+    implementation("dev.rikka.shizuku:api:13.1.5")
+implementation("dev.rikka.shizuku:provider:13.1.5")
 }

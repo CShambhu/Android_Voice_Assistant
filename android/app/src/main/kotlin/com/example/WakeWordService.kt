@@ -34,6 +34,10 @@ class WakeWordService : Service() {
         const val ACTION_START = "hello.boss.START"
         const val ACTION_STOP = "hello.boss.STOP"
         const val ACTION_LANGUAGE = "hello.boss.LANGUAGE"
+
+        // MIC TOGGLE: the notification button sends this.
+        const val ACTION_MIC_TOGGLE = "hello.boss.MIC_TOGGLE"
+        private const val PREF_MIC_ON = "mic_on"
         const val EXTRA_LANGUAGE = "language"
 
         private const val CHANNEL_ID = "hello_boss_listener"
@@ -46,9 +50,23 @@ class WakeWordService : Service() {
         // higher (0.95) is stricter but misses ~1 in 4 real wake words.
         private const val WAKE_THRESHOLD = 0.90f
 
+        // The CPU wake lock is taken with a timeout and renewed while the
+        // service runs, so a stuck service can never hold it forever.
+        private const val CPU_LOCK_TIMEOUT_MS = 10 * 60 * 1000L
+        private const val CPU_LOCK_RENEW_MS = 9 * 60 * 1000L
+
+        // Partial app-name matches need at least this many letters, so a
+        // short label such as "X" can't match unrelated app names.
+        private const val MIN_PARTIAL_MATCH_LENGTH = 3
+
         /** True while the listener is really running (read by the UI). */
         @Volatile
         var isActive: Boolean = false
+            private set
+
+        /** MIC TOGGLE: false while the user has paused the microphone. */
+        @Volatile
+        var micEnabled: Boolean = true
             private set
     }
 
@@ -58,20 +76,43 @@ class WakeWordService : Service() {
     // listener (and its capture thread) isn't put to sleep by Android.
     private var cpuLock: PowerManager.WakeLock? = null
 
+    // Re-arms the timed lock every few minutes while listening continues.
+    private val renewCpuLock = object : Runnable {
+        override fun run() {
+            if (!running.get()) return
+
+            try {
+                cpuLock?.acquire(CPU_LOCK_TIMEOUT_MS)
+            } catch (e: Exception) {
+                Log.e(TAG, "Could not renew the CPU lock", e)
+            }
+
+            mainHandler.postDelayed(this, CPU_LOCK_RENEW_MS)
+        }
+    }
+
     private fun holdCpu() {
         try {
-            if (cpuLock?.isHeld == true) return
-            val pm = getSystemService(POWER_SERVICE) as PowerManager
-            cpuLock = pm.newWakeLock(
-                PowerManager.PARTIAL_WAKE_LOCK,
-                "HelloBoss:listening"
-            ).apply { acquire() }
+            if (cpuLock == null) {
+                val pm = getSystemService(POWER_SERVICE) as PowerManager
+                cpuLock = pm.newWakeLock(
+                    PowerManager.PARTIAL_WAKE_LOCK,
+                    "HelloBoss:listening"
+                ).apply { setReferenceCounted(false) }
+            }
+
+            cpuLock?.acquire(CPU_LOCK_TIMEOUT_MS)
+
+            mainHandler.removeCallbacks(renewCpuLock)
+            mainHandler.postDelayed(renewCpuLock, CPU_LOCK_RENEW_MS)
         } catch (e: Exception) {
             Log.e(TAG, "Could not hold the CPU awake", e)
         }
     }
 
     private fun releaseCpu() {
+        mainHandler.removeCallbacks(renewCpuLock)
+
         try {
             if (cpuLock?.isHeld == true) cpuLock?.release()
         } catch (_: Exception) {
@@ -100,6 +141,10 @@ class WakeWordService : Service() {
         // Restore the chosen language if the service was restarted.
         language = getSharedPreferences("hello_boss_prefs", MODE_PRIVATE)
             .getString("language", "en-US") ?: "en-US"
+
+        // MIC TOGGLE: remember the switch, also across restarts.
+        micEnabled = getSharedPreferences("hello_boss_prefs", MODE_PRIVATE)
+            .getBoolean(PREF_MIC_ON, true)
     }
 
     override fun onStartCommand(
@@ -108,9 +153,29 @@ class WakeWordService : Service() {
         startId: Int
     ): Int {
         when (intent?.action ?: ACTION_START) {
-            ACTION_START -> startListeningService()
+            ACTION_START -> {
+                // MIC TOGGLE: starting from the app means "microphone on",
+                // even if it was paused from the notification earlier.
+                // (intent == null is Android restarting the service, which
+                // keeps the saved choice.)
+                if (intent != null && !micEnabled) {
+                    if (running.get()) {
+                        setMicrophone(true)
+                    } else {
+                        micEnabled = true
+                        getSharedPreferences("hello_boss_prefs", MODE_PRIVATE)
+                            .edit()
+                            .putBoolean(PREF_MIC_ON, true)
+                            .apply()
+                    }
+                }
+
+                startListeningService()
+            }
 
             ACTION_STOP -> stopListeningService()
+
+            ACTION_MIC_TOGGLE -> setMicrophone(!micEnabled)
 
             ACTION_LANGUAGE -> {
                 language = intent?.getStringExtra(EXTRA_LANGUAGE) ?: "en-US"
@@ -157,10 +222,15 @@ class WakeWordService : Service() {
                 buildNotification()
             )
 
-            isActive = true
-            holdCpu()
-            report("status", "listening")
-            startWakeCapture()
+            isActive = micEnabled
+
+            if (micEnabled) {
+                holdCpu()
+                report("status", "listening")
+                startWakeCapture()
+            } else {
+                report("mic", "off")
+            }
         } catch (e: Exception) {
             Log.e(TAG, "Could not start foreground service", e)
             running.set(false)
@@ -173,7 +243,7 @@ class WakeWordService : Service() {
 
 
     private fun startWakeCapture() {
-        if (!running.get()) return
+        if (!running.get() || !micEnabled) return
 
         if (!capturing.compareAndSet(false, true)) return
 
@@ -290,11 +360,11 @@ engine.setCooldownFrames(100)
                     captureThread = null
                     capturing.set(false)
 
-                    if (detected && running.get()) {
+                    if (detected && running.get() && micEnabled) {
                         mainHandler.post {
                             beginCommandRecognition()
                         }
-                    } else if (running.get()) {
+                    } else if (running.get() && micEnabled) {
                         mainHandler.postDelayed({
                             if (
                                 running.get() &&
@@ -456,6 +526,10 @@ override fun onError(error: Int) {
                     RecognizerIntent.EXTRA_PARTIAL_RESULTS,
                     false
                 )
+                // Use the on-device model when the language pack is installed
+                // (private and works without internet). Android falls back to
+                // its online service when the pack is missing.
+                putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
             }
 
             speechRecognizer?.startListening(request)
@@ -870,7 +944,10 @@ private fun goHome() {
 
             // A label with no a-z/0-9 characters (e.g. Nepali) normalizes
             // to "" and would otherwise partially match every request.
-            appName.isNotEmpty() &&
+            // Very short names (e.g. "X") only ever match exactly, otherwise
+            // "close Xender" could close the wrong app.
+            appName.length >= MIN_PARTIAL_MATCH_LENGTH &&
+                requestedName.length >= MIN_PARTIAL_MATCH_LENGTH &&
                 (appName.contains(requestedName) ||
                     requestedName.contains(appName))
         }
@@ -907,7 +984,7 @@ private fun goHome() {
         // Delay "listening" so the result of the command (Opened / Closed /
     // error message) stays visible instead of being replaced instantly.
     mainHandler.postDelayed({
-        if (running.get()) report("status", "listening")
+        if (running.get() && micEnabled) report("status", "listening")
     }, 3000)
 
     mainHandler.postDelayed({
@@ -920,6 +997,49 @@ private fun goHome() {
         startWakeCapture()
     }, 1000)
 }
+
+    // MIC TOGGLE ------------------------------------------------------------
+    // Off = the microphone is released completely (no wake-word listening, no
+    // command recognition). The service and its notification stay, so the same
+    // button can switch it back on.
+    private fun setMicrophone(on: Boolean) {
+        if (!running.get()) return
+        if (on == micEnabled) return
+
+        micEnabled = on
+
+        getSharedPreferences("hello_boss_prefs", MODE_PRIVATE)
+            .edit()
+            .putBoolean(PREF_MIC_ON, on)
+            .apply()
+
+        // The app reads this to show the right button.
+        isActive = on
+
+        if (on) {
+            holdCpu()
+            report("mic", "on")
+            report("status", "listening")
+            startWakeCapture()
+        } else {
+            // Ends the capture loop; it releases the AudioRecord itself.
+            capturing.set(false)
+
+            try {
+                speechRecognizer?.cancel()
+                speechRecognizer?.destroy()
+            } catch (_: Exception) {
+            }
+            speechRecognizer = null
+            restarting = false
+
+            releaseCpu()
+            report("mic", "off")
+        }
+
+        getSystemService(NotificationManager::class.java)
+            .notify(NOTIFICATION_ID, buildNotification())
+    }
 
     private fun stopListeningService() {
                 isActive = false
@@ -945,26 +1065,31 @@ private fun goHome() {
     }
 
     private fun buildNotification(): Notification {
-        val launchIntent =
-            packageManager.getLaunchIntentForPackage(packageName)
+        // MIC TOGGLE: tapping the notification itself switches the microphone.
+        val toggleIntent = PendingIntent.getService(
+            this,
+            1,
+            Intent(this, WakeWordService::class.java)
+                .setAction(ACTION_MIC_TOGGLE),
+            PendingIntent.FLAG_UPDATE_CURRENT or
+                PendingIntent.FLAG_IMMUTABLE
+        )
 
-        val pendingIntent = launchIntent?.let {
-            PendingIntent.getActivity(
-                this,
-                0,
-                it,
-                PendingIntent.FLAG_UPDATE_CURRENT or
-                    PendingIntent.FLAG_IMMUTABLE
-            )
-        }
+        val on = micEnabled
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(applicationInfo.icon)
-            .setContentTitle("Hello Boss is listening")
-            .setContentText("Say Hey Assistant to give a command")
+            .setContentTitle(
+                if (on) "Hello Boss is listening" else "Hello Boss microphone is off"
+            )
+            .setContentText(
+                if (on) "Click to turn off microphone"
+                else "Click to turn on microphone"
+            )
             .setOngoing(true)
+            .setOnlyAlertOnce(true)
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
-            .setContentIntent(pendingIntent)
+            .setContentIntent(toggleIntent)
             .build()
     }
 
